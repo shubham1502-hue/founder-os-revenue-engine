@@ -1,206 +1,142 @@
-import os
+"""Synthetic funnel diagnosis and independent stage scenarios."""
+import argparse
+from pathlib import Path
 
 import pandas as pd
 
-
-REQUIRED_COLUMNS = {
-    "lead_id",
-    "source",
-    "created_at",
-    "demo_booked",
-    "demo_attended",
-    "converted",
-    "revenue",
-    "sales_rep",
+ROOT = Path(__file__).resolve().parents[1]
+REQUIRED_COLUMNS = {"lead_id", "source", "created_at", "demo_booked",
+                    "demo_attended", "converted", "revenue", "sales_rep"}
+STAGES = ("booking", "attendance", "conversion")
+DEFAULT_TARGETS = (0.60, 0.50, 0.20)
+ACTIONS = {
+    "booking": ("Growth owner", "Test booking friction and lead follow-up."),
+    "attendance": ("RevOps owner", "Test reminders and time to demo."),
+    "conversion": ("Sales owner", "Test demo quality, objection handling and follow-up."),
 }
 
 
 def validate_csv_schema(df, input_path="data/raw_data.csv"):
-    missing_columns = sorted(REQUIRED_COLUMNS - set(df.columns))
-    if missing_columns:
-        expected = ", ".join(sorted(REQUIRED_COLUMNS))
-        missing = ", ".join(missing_columns)
-        raise ValueError(
-            f"{input_path} is missing required columns: {missing}. "
-            f"Expected columns: {expected}"
-        )
+    missing = sorted(REQUIRED_COLUMNS - set(df.columns))
+    if missing:
+        raise ValueError(f"{input_path} is missing required columns: {', '.join(missing)}. "
+                         f"Expected columns: {', '.join(sorted(REQUIRED_COLUMNS))}")
 
 
-def load_revenue_data(input_path="data/raw_data.csv"):
+def load_revenue_data(input_path=ROOT / "data/raw_data.csv"):
     df = pd.read_csv(input_path)
     validate_csv_schema(df, input_path)
     return df
 
 
-def analyze_revenue_leak(df):
-    # Basic counts
-    total_leads = len(df)
-    demo_booked = df["demo_booked"].sum()
-    demo_attended = df["demo_attended"].sum()
-    converted = df["converted"].sum()
+def analyze_revenue_leak(df, targets=DEFAULT_TARGETS):
+    validate_csv_schema(df)
+    if df.empty or df["lead_id"].isna().any() or df["lead_id"].duplicated().any():
+        raise ValueError("Expected a non-empty dataset with unique lead IDs.")
+    flags = df[["demo_booked", "demo_attended", "converted"]]
+    if not flags.isin([0, 1]).all().all():
+        raise ValueError("Stage flags must be binary and non-null.")
+    if (df["demo_attended"] > df["demo_booked"]).any() or (df["converted"] > df["demo_attended"]).any():
+        raise ValueError("Stage flags must be nested.")
+    revenue = pd.to_numeric(df["revenue"], errors="coerce")
+    if revenue.isna().any() or not revenue.map(lambda x: float("-inf") < x < float("inf")).all() or (revenue < 0).any():
+        raise ValueError("Revenue must be finite and non-negative.")
+    if (revenue[df["converted"] == 0] != 0).any():
+        raise ValueError("Non-converted leads cannot carry revenue in this model.")
+    if len(targets) != 3 or not all(0 <= t <= 1 for t in targets):
+        raise ValueError("Provide three targets between zero and one.")
+    n = len(df)
+    b, a, c = (int(flags[col].sum()) for col in flags.columns)
+    rates = (b / n, a / b if b else None, c / a if a else None)
+    total = float(revenue.sum())
+    avg = total / c if c else None
+    # Without observed downstream rates and revenue per conversion, the
+    # counterfactual is unidentified, not zero.
+    scenarios = []
+    for i, name in enumerate(STAGES):
+        rate = rates[i]
+        identified = avg is not None and all(x is not None for x in rates)
+        def uplift(goal):
+            if not identified:
+                return None
+            adjusted = list(rates)
+            adjusted[i] = min(1.0, max(rate, goal))
+            return max(0.0, n * adjusted[0] * adjusted[1] * adjusted[2] * avg - total)
+        scenarios.append({
+            "stage": name, "observed": rate, "target": targets[i],
+            "target_uplift": uplift(targets[i]),
+            "uplift_1pp": uplift(rate + .01) if rate is not None else None,
+            "uplift_5pp": uplift(rate + .05) if rate is not None else None,
+            "uplift_10pp": uplift(rate + .10) if rate is not None else None,
+        })
+    ranked = sorted((s for s in scenarios if s["target_uplift"] is not None and s["target_uplift"] > 1e-8),
+                    key=lambda s: s["target_uplift"], reverse=True)
+    return {"total_leads": n, "demo_booked": b, "demo_attended": a, "converted": c,
+            "booking_rate": rates[0], "attendance_rate": rates[1], "conversion_rate": rates[2],
+            "total_revenue": total, "avg_revenue_per_conversion": avg,
+            "scenarios": scenarios, "priority": ranked[0]["stage"] if ranked else None}
 
-    # Conversion rates
-    booking_rate = demo_booked / total_leads
-    attendance_rate = demo_attended / demo_booked if demo_booked else 0
-    conversion_rate = converted / demo_attended if demo_attended else 0
 
-    # Revenue
-    total_revenue = df["revenue"].sum()
-
-    # Expected revenue (if no leaks)
-    avg_revenue_per_conversion = df[df["converted"] == 1]["revenue"].mean()
-
-    expected_conversions = total_leads * 0.6 * 0.5 * 0.2
-    expected_revenue = expected_conversions * avg_revenue_per_conversion
-
-    revenue_leak = expected_revenue - total_revenue
-
-    return {
-        "total_leads": total_leads,
-        "booking_rate": booking_rate,
-        "attendance_rate": attendance_rate,
-        "conversion_rate": conversion_rate,
-        "total_revenue": total_revenue,
-        "expected_revenue": expected_revenue,
-        "revenue_leak": revenue_leak,
-    }
+def money(value):
+    return "N/A" if value is None else f"INR {value:,.0f}"
 
 
-def biggest_leak_stage(metrics):
-    drop_offs = {
-        "Booking Drop": 1 - metrics["booking_rate"],
-        "Attendance Drop": 1 - metrics["attendance_rate"],
-        "Conversion Drop": 1 - metrics["conversion_rate"],
-    }
-    return max(drop_offs, key=drop_offs.get)
-
-
-def founder_action_fields(metrics):
-    stage = biggest_leak_stage(metrics)
-    if stage == "Booking Drop":
-        return {
-            "stage": stage,
-            "problem": "Users are not booking enough demos after entering the funnel.",
-            "evidence": (
-                f"Demo booking rate is {metrics['booking_rate']:.2%} "
-                "against the 60% operating assumption."
-            ),
-            "action": "Improve landing page CTA, reduce booking friction, and add faster lead follow-up.",
-            "owner": "Growth owner with founder review",
-        }
-    if stage == "Attendance Drop":
-        return {
-            "stage": stage,
-            "problem": "Booked users are not attending demos consistently.",
-            "evidence": (
-                f"Demo attendance rate is {metrics['attendance_rate']:.2%} "
-                "against the 50% operating assumption."
-            ),
-            "action": (
-                "Add WhatsApp reminders, calendar nudges, and reduce the wait "
-                "between booking and demo."
-            ),
-            "owner": "RevOps owner with sales team follow-up",
-        }
-    return {
-        "stage": stage,
-        "problem": "Demo attendees are not converting into paid customers at the expected rate.",
-        "evidence": (
-            f"Conversion rate is {metrics['conversion_rate']:.2%} "
-            "against the 20% operating assumption."
-        ),
-        "action": "Improve the sales pitch, objection handling, pricing clarity, and post-demo follow-up.",
-        "owner": "Founder or sales lead",
-    }
+def percent(value):
+    return "N/A" if value is None else f"{value:.2%}"
 
 
 def build_founder_action_memo(metrics):
-    fields = founder_action_fields(metrics)
-    expected_impact = (
-        f"Closing the current funnel leak could recover up to INR {metrics['revenue_leak']:,.0f} "
-        "against the modeled expected revenue baseline."
-    )
-
-    memo_lines = [
-        "# Founder Action Memo",
-        "",
-        "## Problem",
-        "",
-        fields["problem"],
-        "",
-        "## Evidence",
-        "",
-        fields["evidence"],
-        f"Current revenue leakage estimate: INR {metrics['revenue_leak']:,.0f}.",
-        "",
-        "## Action",
-        "",
-        fields["action"],
-        "",
-        "## Owner",
-        "",
-        fields["owner"],
-        "",
-        "## Expected impact",
-        "",
-        expected_impact,
-        "",
-    ]
-    return "\n".join(memo_lines)
+    lines = ["# Funnel Decision Memo", "", "Synthetic cohort; illustrative targets, not observed market benchmarks.",
+             "", f"Leads: {metrics['total_leads']:,}; booked: {metrics['demo_booked']:,}; "
+             f"attended: {metrics['demo_attended']:,}; converted: {metrics['converted']:,}.",
+             f"Observed cohort revenue: {money(metrics['total_revenue'])}.", "",
+             "| Stage | Observed | Target | Incremental revenue to target | +1 pp | +5 pp | +10 pp |",
+             "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for s in metrics["scenarios"]:
+        lines.append(f"| {s['stage']} | {percent(s['observed'])} | {percent(s['target'])} | "
+                     f"{money(s['target_uplift'])} | {money(s['uplift_1pp'])} | "
+                     f"{money(s['uplift_5pp'])} | {money(s['uplift_10pp'])} |")
+    lines.extend(["", "## Decision"])
+    stage = metrics["priority"]
+    if stage:
+        owner, action = ACTIONS[stage]
+        lines.extend([f"First investigation under the configured target gaps: {stage}.",
+                      f"Owner: {owner}. {action}"])
+    else:
+        lines.append("No positive, identifiable target-gap scenario. Review targets or collect more data.")
+    lines.extend(["", "## Limits",
+                  "Each scenario changes only one conditional rate, holds the other rates and revenue per "
+                  "conversion constant, and caps conversion at 100%. Scenarios are not additive. "
+                  "The result is modeled incremental gross revenue, not profit or guaranteed recovery. "
+                  "Root causes, feasibility, incremental costs, contribution margin, and cohort maturity "
+                  "require separate evidence. Test a narrow intervention before scaling.", ""])
+    return "\n".join(lines)
 
 
-def write_founder_action_memo(metrics, output_path="outputs/founder_action_memo.md"):
-    output_dir = os.path.dirname(output_path)
-    if output_dir:
-        os.makedirs(output_dir, exist_ok=True)
-
-    with open(output_path, "w", encoding="utf-8") as handle:
-        handle.write(build_founder_action_memo(metrics))
-
-    if not os.path.isfile(output_path):
-        raise RuntimeError(f"Expected founder action memo at {output_path}")
-    return output_path
+def write_founder_action_memo(metrics, output_path=ROOT / "outputs/founder_action_memo.md"):
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(build_founder_action_memo(metrics), encoding="utf-8")
+    return str(path)
 
 
 def print_revenue_report(metrics):
-    print("\n===== FUNNEL METRICS =====")
-    print(f"Total Leads: {metrics['total_leads']}")
-    print(f"Demo Booking Rate: {metrics['booking_rate']:.2%}")
-    print(f"Demo Attendance Rate: {metrics['attendance_rate']:.2%}")
-    print(f"Conversion Rate: {metrics['conversion_rate']:.2%}")
-
-    print("\n===== REVENUE =====")
-    print(f"Total Revenue: INR {metrics['total_revenue']:,.0f}")
-    print(f"Expected Revenue: INR {metrics['expected_revenue']:,.0f}")
-    print(f"Revenue Leakage: INR {metrics['revenue_leak']:,.0f}")
-
-    stage = biggest_leak_stage(metrics)
-
-    print("\n===== INSIGHTS =====")
-    print(f"Biggest Leak Stage: {stage}")
-
-    if stage == "Booking Drop":
-        print("Problem: Users not booking demos")
-        print("Fix: Improve landing page CTA, faster lead follow-up")
-    elif stage == "Attendance Drop":
-        print("Problem: Users not attending demos")
-        print("Fix: WhatsApp reminders, calendar nudges, shorter wait time")
-    else:
-        print("Problem: Low conversion after demo")
-        print("Fix: Improve sales pitch, objection handling, pricing clarity")
+    print(build_founder_action_memo(metrics))
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path, default=ROOT / "data/raw_data.csv")
+    parser.add_argument("--output", type=Path, default=ROOT / "outputs/founder_action_memo.md")
+    parser.add_argument("--targets", nargs=3, type=float, default=DEFAULT_TARGETS,
+                        metavar=("BOOKING", "ATTENDANCE", "CONVERSION"))
+    args = parser.parse_args()
     try:
-        df = load_revenue_data()
+        metrics = analyze_revenue_leak(load_revenue_data(args.input), args.targets)
     except ValueError as exc:
-        print(f"Invalid CSV schema: {exc}")
-        raise SystemExit(1) from exc
-
-    metrics = analyze_revenue_leak(df)
+        parser.error(str(exc))
     print_revenue_report(metrics)
-    memo_path = write_founder_action_memo(metrics)
-    print(f"\nFounder action memo written to {memo_path}")
+    write_founder_action_memo(metrics, args.output)
 
 
 if __name__ == "__main__":
