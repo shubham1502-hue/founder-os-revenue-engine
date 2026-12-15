@@ -1,67 +1,16 @@
-import pandas as pd
+"""Illustrative task queue ranked by independent target-gap opportunity, before costs."""
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "analysis"))
+from revenue_leak import ACTIONS, analyze_revenue_leak, load_revenue_data, money, percent
 
-# Load data
-df = pd.read_csv("data/raw_data.csv")
-
-# Funnel metrics
-total_leads = len(df)
-demo_booked = df["demo_booked"].sum()
-demo_attended = df["demo_attended"].sum()
-converted = df["converted"].sum()
-
-booking_rate = demo_booked / total_leads
-attendance_rate = demo_attended / demo_booked if demo_booked else 0
-conversion_rate = converted / demo_attended if demo_attended else 0
-
-# Identify problem areas
-problems = []
-
-problems.append({
-    "task": "Improve demo booking rate",
-    "impact": 8 if booking_rate < 0.6 else 5,
-    "urgency": 7,
-    "effort": 5
-})
-
-problems.append({
-    "task": "Improve demo attendance",
-    "impact": 9 if attendance_rate < 0.6 else 6,
-    "urgency": 8,
-    "effort": 4
-})
-
-problems.append({
-    "task": "Improve sales conversion",
-    "impact": 10 if conversion_rate < 0.25 else 6,
-    "urgency": 9,
-    "effort": 6
-})
-
-# Create DataFrame
-tasks_df = pd.DataFrame(problems)
-
-# Priority Score
-tasks_df["priority_score"] = (tasks_df["impact"] * tasks_df["urgency"]) / tasks_df["effort"]
-
-# Sort tasks
-tasks_df = tasks_df.sort_values(by="priority_score", ascending=False)
-
-print("\n===== PRIORITY TASK LIST =====")
-print(tasks_df)
-print("\n===== FOUNDER RECOMMENDATION =====")
-
-top_task = tasks_df.iloc[0]["task"]
-
-print(f"FOCUS AREA: {top_task}")
-
-if "booking" in top_task.lower():
-    print("→ Fix landing page + reduce friction")
-    print("→ Add instant lead follow-up")
-
-elif "attendance" in top_task.lower():
-    print("→ Add WhatsApp reminders")
-    print("→ Reduce time gap between booking & demo")
-
-else:
-    print("→ Train sales team")
-    print("→ Improve demo script & objection handling")
+if __name__ == "__main__":
+    metrics = analyze_revenue_leak(load_revenue_data())
+    ranked = sorted((s for s in metrics["scenarios"] if s["target_uplift"] is not None and s["target_uplift"] > 1e-8), key=lambda s: s["target_uplift"], reverse=True)
+    print("Synthetic investigation queue; not a resource allocation decision.")
+    for i, scenario in enumerate(ranked, 1):
+        owner, action = ACTIONS[scenario["stage"]]
+        print(f"{i}. {scenario['stage']}: {money(scenario['target_uplift'])} modeled gross revenue; {owner}. {action}")
+    if not ranked:
+        print("No identifiable positive target-gap scenario.")
+    print("Estimate intervention cost, feasibility and contribution margin before prioritizing delivery.")

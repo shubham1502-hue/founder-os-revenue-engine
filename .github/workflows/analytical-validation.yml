@@ -1,0 +1,23 @@
+name: Analytical validation
+on:
+  pull_request:
+  push:
+    branches: [main, 'fix/revenue-opportunity-methodology']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Validate calculations and sample output
+        run: |
+          python -m pip install pandas numpy pytest
+          python -m pytest tests -q
+          python analysis/revenue_leak.py --output /tmp/funnel-memo.md
+          diff -u outputs/founder_action_memo.md /tmp/funnel-memo.md
+          python execution/task_prioritization.py
+          python communication/investor_update.py
