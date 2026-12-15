@@ -24,6 +24,6 @@ Use the checked-in synthetic cohort for the published example. The optional gene
 - [Sample decision memo](outputs/founder_action_memo.md): observed rates, independent scenarios, sensitivity and investigation priority.
 - [Case interpretation](case/founder_case.md): decision and limits.
 - [Source](analysis/revenue_leak.py) and [tests](tests/): model and validation.
-- [Founder OS](https://github.com/shubham1502-hue/founder-os): related operating frameworks.
+- [Workflow Automation ROI](https://github.com/shubham1502-hue/founder-ai-workflow-roi-os): complementary resource-allocation analysis.
 
 The task and communication scripts provide illustrative follow-up language. They do not constitute investor reporting or a validated execution plan.
